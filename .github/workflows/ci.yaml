@@ -1,0 +1,214 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  hygiene-and-security:
+    name: Hygiene, gitleaks, actionlint & cargo-deny
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: rustup show active-toolchain
+
+      - name: Check formatting, forbidden patterns & public hygiene
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fmt --all -- --check
+          CARGO_TERM_COLOR=never cargo tree --all-features --target all --locked > "$RUNNER_TEMP/dependencies.txt"
+          if grep -E '(^|[[:space:]])(openssl|openssl-sys|native-tls|ring|rsa) v' "$RUNNER_TEMP/dependencies.txt"; then
+            echo "Forbidden TLS or cryptography dependency" >&2
+            exit 1
+          fi
+          python3 - <<'PY'
+          import re
+          import subprocess
+          from pathlib import Path
+
+          cyrillic = re.compile(r"[\u0400-\u052f\u1c80-\u1c8f\u2de0-\u2dff\ua640-\ua69f\U0001e030-\U0001e08f]")
+          local_path = re.compile(r"/(?:home|Users|srv)/")
+          lint_override = re.compile(r"#!?\s*\[\s*(?:allow|expect)\s*\(")
+          unsafe = re.compile(r"\bunsafe\b")
+          forbidden_tls = re.compile(r'^name = "(openssl|openssl-sys|native-tls)"', re.MULTILINE)
+          if forbidden_tls.search(Path("Cargo.lock").read_text()):
+              raise SystemExit("Forbidden TLS dependency in Cargo.lock")
+
+          for name in subprocess.check_output(["git", "ls-files", "-z"]).decode().split("\0"):
+              if not name:
+                  continue
+              path = Path(name)
+              text = path.read_text(encoding="utf-8")
+              if cyrillic.search(name + "\n" + text):
+                  raise SystemExit(f"Cyrillic text in {path}")
+              if local_path.search(text):
+                  raise SystemExit(f"Host-local path in {path}")
+              if path.parts[0] == "src" and lint_override.search(text):
+                  raise SystemExit(f"Forbidden allow/expect attribute in {path}")
+              if path.parts[0] in {"src", "tests"} and unsafe.search(text):
+                  raise SystemExit(f"Forbidden unsafe keyword in {path}")
+          PY
+
+      - name: Scan secrets with gitleaks
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz -o "$RUNNER_TEMP/gitleaks.tgz"
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $RUNNER_TEMP/gitleaks.tgz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/gitleaks.tgz" -C "$RUNNER_TEMP" gitleaks
+          "$RUNNER_TEMP/gitleaks" dir --no-banner --redact=100 .
+
+      - name: Lint workflows with actionlint
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz -o "$RUNNER_TEMP/actionlint.tgz"
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/actionlint.tgz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/actionlint.tgz" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint" -color=false
+
+      - name: Check licenses, bans & sources with cargo-deny
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz -o "$RUNNER_TEMP/cargo-deny.tgz"
+          echo "f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c  $RUNNER_TEMP/cargo-deny.tgz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/cargo-deny.tgz" -C "$RUNNER_TEMP" --strip-components=1 --wildcards "*/cargo-deny"
+          export PATH="$RUNNER_TEMP:$PATH"
+          cargo deny check licenses sources bans -D warnings
+
+  clippy-and-docs:
+    name: Clippy & rustdoc
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: rustup show active-toolchain
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: "ci-clippy-ubuntu"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Run Clippy on all targets
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Run strict Clippy on the library
+        run: >-
+          cargo clippy --lib --locked -- -D warnings
+          -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic
+
+      - name: Build rustdoc with warnings as errors
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps --locked
+
+  rust-unit-tests:
+    name: Rust unit tests and test compilation (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: rustup show active-toolchain
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: "ci-test-${{ matrix.os }}"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Run library unit tests
+        run: cargo test --lib --locked
+
+      - name: Compile all test targets
+        run: cargo test --tests --no-run --locked
+
+  postgres-tests:
+    name: PostgreSQL 19 integration tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Pull PostgreSQL 19 image
+        run: docker pull postgres:19-alpine
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: rustup show active-toolchain
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: "ci-pg-ubuntu"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Run full PostgreSQL 19 behaviour & hardening suite
+        run: cargo test --test it --locked
+
+  package-and-notices:
+    name: Package crate & third-party notices
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: rustup show active-toolchain
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: "ci-clippy-ubuntu"
+          save-if: false
+
+      - name: Verify crate packaging
+        run: cargo package --locked
+
+      - name: Verify third-party notice generation
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/release-notices.py > "$RUNNER_TEMP/THIRD-PARTY.txt"
+          test -s "$RUNNER_TEMP/THIRD-PARTY.txt"
