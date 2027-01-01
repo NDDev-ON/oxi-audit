@@ -1,7 +1,7 @@
 # oxi-audit
 
-[![CI](https://github.com/NDDev-Technocracy-OpenNetwork/oxi-audit/actions/workflows/ci.yaml/badge.svg)](https://github.com/NDDev-Technocracy-OpenNetwork/oxi-audit/actions/workflows/ci.yaml)
-[![CodeQL](https://github.com/NDDev-Technocracy-OpenNetwork/oxi-audit/actions/workflows/codeql.yaml/badge.svg)](https://github.com/NDDev-Technocracy-OpenNetwork/oxi-audit/actions/workflows/codeql.yaml)
+[![CI](https://github.com/NDDev-ON/oxi-audit/actions/workflows/ci.yaml/badge.svg)](https://github.com/NDDev-ON/oxi-audit/actions/workflows/ci.yaml)
+[![CodeQL](https://github.com/NDDev-ON/oxi-audit/actions/workflows/codeql.yaml/badge.svg)](https://github.com/NDDev-ON/oxi-audit/actions/workflows/codeql.yaml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
 PostgreSQL records who changed a row in the same transaction as the change. If the
@@ -394,12 +394,14 @@ for the Mozilla root CA data in `webpki-roots`.
 
 CI uses GitHub-hosted `ubuntu-24.04` and `macos-26` runners. We distribute
 `oxi-audit` exclusively through GitHub Releases and do not publish to `crates.io`.
-The release workflow verifies SLSA provenance for all three assets. To verify
-a downloaded release yourself, run these commands in the download directory.
+The release workflow verifies SLSA provenance for all three assets. Because
+`v0.1.1` was published before the repository transferred to `NDDev-ON`, verify
+its downloaded assets against its original signing identity (future releases
+published under `NDDev-ON` verify with `--repo NDDev-ON/oxi-audit`):
 
 ```sh
 for file in oxi-audit-0.1.1.crate THIRD-PARTY.txt SHA256SUMS; do
-    gh attestation verify "$file" --repo NDDev-Technocracy-OpenNetwork/oxi-audit --source-ref refs/tags/v0.1.1 || exit 1
+    gh attestation verify "$file" --owner NDDev-Technocracy-OpenNetwork --signer-repo NDDev-Technocracy-OpenNetwork/oxi-audit --source-ref refs/tags/v0.1.1 || exit 1
 done
 sha256sum --check --strict SHA256SUMS
 ```

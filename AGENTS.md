@@ -1,4 +1,4 @@
-# Oxi Audit (`NDDev-Technocracy-OpenNetwork/oxi-audit`)
+# Oxi Audit (`NDDev-ON/oxi-audit`)
 
 `oxi-audit` is an Apache-2.0 Rust library for transactional PostgreSQL audit logs.
 The database captures changes. Rust installs the schema, manages privileges and
